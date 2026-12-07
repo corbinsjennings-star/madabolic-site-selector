@@ -377,6 +377,19 @@ If total score < 70, replace "nearby_alternative": null with:
   }`;
 }
 
+// Model output sometimes contains raw line breaks/tabs inside JSON strings, which
+// JSON.parse rejects. Try strict parse first, then retry with control chars flattened.
+function safeParseModelJson(str) {
+  try {
+    return JSON.parse(str);
+  } catch (e) {
+    const cleaned = str
+      .replace(/[\u0000-\u001F]+/g, ' ')   // raw newlines/tabs -> spaces
+      .replace(/,\s*([}\]])/g, '$1');       // trailing commas
+    return JSON.parse(cleaned);
+  }
+}
+
 async function scoreAddressWithLLM(address) {
   if (!ANTHROPIC_API_KEY) {
     throw new Error('ANTHROPIC_API_KEY not configured. Set it in environment variables.');
@@ -406,7 +419,7 @@ async function scoreAddressWithLLM(address) {
   if (fenceMatch) jsonStr = fenceMatch[1];
   const objMatch = jsonStr.match(/\{[\s\S]*\}/);
   if (!objMatch) throw new Error('No JSON found in response: ' + fullText.slice(0, 300));
-  const parsed = JSON.parse(objMatch[0]);
+  const parsed = safeParseModelJson(objMatch[0]);
 
   // Short-circuit: if AI requested clarification, return without scoring
   if (parsed.clarification_needed) {
@@ -559,7 +572,7 @@ async function findBestInCityWithLLM(area) {
   if (fenceMatch) jsonStr = fenceMatch[1];
   const objMatch = jsonStr.match(/\{[\s\S]*\}/);
   if (!objMatch) throw new Error('No JSON found in city-search response: ' + fullText.slice(0, 300));
-  const parsed = JSON.parse(objMatch[0]);
+  const parsed = safeParseModelJson(objMatch[0]);
 
   // Short-circuit: if AI requested clarification, return without scoring
   if (parsed.clarification_needed) {
