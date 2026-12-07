@@ -17,7 +17,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
-const SCORING_MODEL = process.env.SCORING_MODEL || 'claude-sonnet-5-5';
+const SCORING_MODEL = process.env.SCORING_MODEL || 'claude-opus-5-5';
 
 // ============ DATA STORE (JSON file) ============
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -390,6 +390,46 @@ function safeParseModelJson(str) {
   }
 }
 
+// Runs the model with web search and a `submit_result` tool. The model hands back its
+// final answer as tool input, which the API delivers as already-parsed JSON — no fragile
+// text parsing. Falls back to text-JSON extraction if the model writes it out instead.
+async function runModelForJson(client, prompt, { maxSearches = 6, maxTokens = 16000 } = {}) {
+  const tools = [
+    { type: 'web_search_20250305', name: 'web_search', max_uses: maxSearches },
+    {
+      name: 'submit_result',
+      description: 'Submit the final answer. Call exactly once, at the end, with the complete JSON object described in the instructions as the input.',
+      input_schema: { type: 'object', additionalProperties: true }
+    }
+  ];
+  const messages = [{
+    role: 'user',
+    content: prompt + '\n\nDELIVERY: when your research and scoring are complete, call the submit_result tool with the full JSON object (exact structure described above) as its input. Do not write the JSON as plain text.'
+  }];
+
+  let response;
+  for (let turn = 0; turn < 6; turn++) {
+    response = await client.messages.create({ model: SCORING_MODEL, max_tokens: maxTokens, tools, messages });
+    const submit = (response.content || []).find(b => b.type === 'tool_use' && b.name === 'submit_result');
+    if (submit && submit.input && Object.keys(submit.input).length) return submit.input;
+    if (response.stop_reason === 'pause_turn') {
+      // Long-running server-side search turn: hand the partial turn back so the model continues.
+      messages.push({ role: 'assistant', content: response.content });
+      continue;
+    }
+    break;
+  }
+
+  // Fallback: model wrote JSON as text
+  const fullText = (response.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+  let jsonStr = fullText;
+  const fenceMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenceMatch) jsonStr = fenceMatch[1];
+  const objMatch = jsonStr.match(/\{[\s\S]*\}/);
+  if (!objMatch) throw new Error('Model did not return a result. stop_reason=' + response.stop_reason + ' text=' + fullText.slice(0, 300));
+  return safeParseModelJson(objMatch[0]);
+}
+
 async function scoreAddressWithLLM(address) {
   if (!ANTHROPIC_API_KEY) {
     throw new Error('ANTHROPIC_API_KEY not configured. Set it in environment variables.');
@@ -398,28 +438,7 @@ async function scoreAddressWithLLM(address) {
   const benchmarks = (loadStore().locations || []).filter(l => l.demographic_scores);
   const prompt = buildScoringPrompt(address, benchmarks);
 
-  const response = await client.messages.create({
-    model: SCORING_MODEL,
-    max_tokens: 4000,
-    tools: [{
-      type: 'web_search_20250305',
-      name: 'web_search',
-      max_uses: 6
-    }],
-    messages: [{ role: 'user', content: prompt }]
-  });
-
-  // Concatenate text blocks from final response
-  const textBlocks = (response.content || []).filter(b => b.type === 'text').map(b => b.text);
-  const fullText = textBlocks.join('\n').trim();
-
-  // Extract JSON (may be wrapped in code fence or have other text)
-  let jsonStr = fullText;
-  const fenceMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
-  if (fenceMatch) jsonStr = fenceMatch[1];
-  const objMatch = jsonStr.match(/\{[\s\S]*\}/);
-  if (!objMatch) throw new Error('No JSON found in response: ' + fullText.slice(0, 300));
-  const parsed = safeParseModelJson(objMatch[0]);
+  const parsed = await runModelForJson(client, prompt, { maxSearches: 6 });
 
   // Short-circuit: if AI requested clarification, return without scoring
   if (parsed.clarification_needed) {
@@ -558,21 +577,7 @@ async function findBestInCityWithLLM(area) {
   const benchmarks = (loadStore().locations || []).filter(l => l.demographic_scores);
   const prompt = buildCitySearchPrompt(area, benchmarks);
 
-  const response = await client.messages.create({
-    model: SCORING_MODEL,
-    max_tokens: 5000,
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }],
-    messages: [{ role: 'user', content: prompt }]
-  });
-
-  const textBlocks = (response.content || []).filter(b => b.type === 'text').map(b => b.text);
-  const fullText = textBlocks.join('\n').trim();
-  let jsonStr = fullText;
-  const fenceMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
-  if (fenceMatch) jsonStr = fenceMatch[1];
-  const objMatch = jsonStr.match(/\{[\s\S]*\}/);
-  if (!objMatch) throw new Error('No JSON found in city-search response: ' + fullText.slice(0, 300));
-  const parsed = safeParseModelJson(objMatch[0]);
+  const parsed = await runModelForJson(client, prompt, { maxSearches: 8 });
 
   // Short-circuit: if AI requested clarification, return without scoring
   if (parsed.clarification_needed) {
