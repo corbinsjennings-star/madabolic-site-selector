@@ -388,7 +388,6 @@ async function scoreAddressWithLLM(address) {
   const response = await client.messages.create({
     model: SCORING_MODEL,
     max_tokens: 4000,
-    temperature: 0,
     tools: [{
       type: 'web_search_20250305',
       name: 'web_search',
@@ -549,7 +548,6 @@ async function findBestInCityWithLLM(area) {
   const response = await client.messages.create({
     model: SCORING_MODEL,
     max_tokens: 5000,
-    temperature: 0,
     tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }],
     messages: [{ role: 'user', content: prompt }]
   });
