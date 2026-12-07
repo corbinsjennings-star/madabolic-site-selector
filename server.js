@@ -17,7 +17,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
-const SCORING_MODEL = process.env.SCORING_MODEL || 'claude-sonnet-4-5-20250929';
+const SCORING_MODEL = process.env.SCORING_MODEL || 'claude-sonnet-5-5';
 
 // ============ DATA STORE (JSON file) ============
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
