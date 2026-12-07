@@ -127,6 +127,43 @@ function saveCache(cache) {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(SCORE_CACHE_PATH, JSON.stringify(cache, null, 2));
 }
+// ============ INPUT CANONICALIZATION ============
+// "cincinnati", "Cinncinati", "Cincinnati OH" and "Cincinnati, Ohio" should all hit the same
+// cached result. A fast model call maps free-text input to one canonical form; the mapping is
+// itself cached so each spelling is only resolved once. Ambiguous input (e.g. "Arlington")
+// is left as-is so the clarification flow still kicks in.
+const CANON_MODEL = process.env.CANON_MODEL || 'claude-haiku-5-5';
+
+async function canonicalizeInput(mode, raw) {
+  const norm = normalizeAddress(raw);
+  const aliasKey = `alias::${mode}::${norm}`;
+  const cache = loadCache();
+  if (cache[aliasKey]) return cache[aliasKey].canonical;
+  if (!ANTHROPIC_API_KEY) return raw;
+  const instructions = mode === 'city'
+    ? `Convert this US place search into one canonical form. Fix typos. Use "City, ST" for a city (e.g. "Cincinnati, OH"), "Region Name, ST" for a named region (e.g. "Northern Virginia, VA"), "Neighborhood, City, ST" for a neighborhood, or the full state name for a state. If it could reasonably mean more than one place (e.g. "Arlington", "Portland", "Springfield" with no state), answer exactly AMBIGUOUS.`
+    : `Convert this US street address into one canonical USPS-style form: "123 Main St, City, ST 12345". Fix typos and expand nothing beyond standard USPS abbreviations. Include the ZIP only if you are confident of it. If the city or state is missing and the street could exist in more than one place, answer exactly AMBIGUOUS.`;
+  try {
+    const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+    const r = await client.messages.create({
+      model: CANON_MODEL,
+      max_tokens: 60,
+      messages: [{ role: 'user', content: `${instructions}\n\nInput: ${raw}\n\nReply with only the canonical form, nothing else.` }]
+    });
+    const out = ((r.content || []).find(b => b.type === 'text') || {}).text || '';
+    const canonical = out.trim().split('\n')[0].replace(/^["']|["']$/g, '').trim();
+    if (!canonical || /^AMBIGUOUS$/i.test(canonical) || canonical.length > 120) return raw;
+    const c2 = loadCache();
+    c2[aliasKey] = { canonical, ts: new Date().toISOString() };
+    saveCache(c2);
+    console.log(`[canon] ${mode}: "${raw}" -> "${canonical}"`);
+    return canonical;
+  } catch (e) {
+    console.error('[canon] failed, using raw input:', e.message);
+    return raw;
+  }
+}
+
 function getCachedScore(mode, addr) {
   return loadCache()[cacheKey(mode, addr)];
 }
@@ -637,7 +674,7 @@ app.post('/api/score', async (req, res) => {
     return res.status(503).json({ error: 'Scoring is not configured. Set ANTHROPIC_API_KEY in environment variables.' });
   }
   try {
-    const cleanAddr = address.trim();
+    const cleanAddr = await canonicalizeInput('score', address.trim());
     if (!force) {
       const cached = getCachedScore('score', cleanAddr);
       if (cached) {
@@ -704,8 +741,9 @@ async function ensureCorridorCoords(result) {
 // Find best corridor in a city, region, metro area, or state (cached for consistency)
 app.post('/api/find-best-in-city', async (req, res) => {
   const body = req.body || {};
-  const area = (body.area || body.city || '').trim();
+  const rawArea = (body.area || body.city || '').trim();
   const force = !!body.force;
+  let area = rawArea;
   if (!area || area.length < 2) {
     return res.status(400).json({ error: 'area or city required (string)' });
   }
@@ -713,6 +751,7 @@ app.post('/api/find-best-in-city', async (req, res) => {
     return res.status(503).json({ error: 'Scoring is not configured. Set ANTHROPIC_API_KEY.' });
   }
   try {
+    area = await canonicalizeInput('city', rawArea);
     if (!force) {
       const cached = getCachedScore('city', area);
       if (cached) {
