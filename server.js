@@ -545,12 +545,13 @@ Return ONLY valid JSON, no markdown:
   "recommended_address": "<the #1 ranked corridor — city + neighborhood + street + cross-streets>",
   "recommendation_reasoning": "2-3 sentences on why this corridor is #1 over the others",
   "top_corridors": [
-    {"rank": 1, "address": "<same as recommended_address>", "estimated_score": <number 0-100>, "reasoning": "1-2 sentence why this is #1"},
-    {"rank": 2, "address": "<corridor 2 city + neighborhood + street>", "estimated_score": <number 0-100>, "reasoning": "1-2 sentence why this is #2"},
-    {"rank": 3, "address": "<corridor 3 ...>", "estimated_score": <number 0-100>, "reasoning": "..."},
-    {"rank": 4, "address": "<corridor 4 ...>", "estimated_score": <number 0-100>, "reasoning": "..."},
-    {"rank": 5, "address": "<corridor 5 ...>", "estimated_score": <number 0-100>, "reasoning": "..."}
+    {"rank": 1, "address": "<same as recommended_address>", "estimated_score": <number 0-100>, "reasoning": "1-2 sentence why this is #1", "lat": <decimal latitude of the corridor's best storefront spot>, "lng": <decimal longitude>},
+    {"rank": 2, "address": "<corridor 2 city + neighborhood + street>", "estimated_score": <number 0-100>, "reasoning": "1-2 sentence why this is #2", "lat": <number>, "lng": <number>},
+    {"rank": 3, "address": "<corridor 3 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
+    {"rank": 4, "address": "<corridor 4 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
+    {"rank": 5, "address": "<corridor 5 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>}
   ],
+  (lat/lng: give your best precise coordinates for the center of each recommended corridor so it can be pinned on a map.)
   "alternative_corridors_considered": ["<short list of any other corridors briefly considered but didn't make top 5>"],
   "scores": {
     "stability": <0-18>, "psychographics": <0-12>, "walkability": <0-10>, "competition": <0-9>,
@@ -657,6 +658,49 @@ app.post('/api/score', async (req, res) => {
   }
 });
 
+// ============ MAP COORDINATES ============
+// Ensures every top corridor has lat/lng for the map. Uses the model's coordinates when
+// present; otherwise geocodes via OpenStreetMap Nominatim (free, no key). Returns true if
+// anything was filled in so the caller can re-save the cache.
+function geocodeCandidates(addr) {
+  const s = String(addr || '');
+  const [beforeColon, afterColon = ''] = s.split(':');
+  const parts = beforeColon.split(/\s+[—–-]\s+/); // "City, ST — Neighborhood"
+  const cityPart = parts[0] || '';
+  const hood = parts[1] || '';
+  const firstStreet = (afterColon.split(/\s+(between|at|from|near|and|,|\()\s*/i)[0] || '').trim();
+  const out = [];
+  if (firstStreet && cityPart) out.push(`${firstStreet}, ${cityPart}`);
+  if (hood && cityPart) out.push(`${hood.replace(/\s+(Square|District|Corridor)$/i, '')}, ${cityPart}`);
+  if (cityPart) out.push(cityPart);
+  return [...new Set(out)];
+}
+
+async function nominatim(q) {
+  const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=' + encodeURIComponent(q);
+  const r = await fetch(url, { headers: { 'User-Agent': 'madabolic-site-selector/1.0' } });
+  if (!r.ok) return null;
+  const j = await r.json();
+  return j && j[0] ? { lat: parseFloat(j[0].lat), lng: parseFloat(j[0].lon) } : null;
+}
+
+async function ensureCorridorCoords(result) {
+  const list = Array.isArray(result && result.top_corridors) ? result.top_corridors : [];
+  let changed = false;
+  for (const c of list) {
+    const lat = Number(c.lat), lng = Number(c.lng);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat !== 0) continue;
+    for (const q of geocodeCandidates(c.address)) {
+      try {
+        const hit = await nominatim(q);
+        await new Promise(r => setTimeout(r, 1100)); // Nominatim: max 1 request/second
+        if (hit) { c.lat = hit.lat; c.lng = hit.lng; c.coords_approx = true; changed = true; break; }
+      } catch (e) { /* skip, try next candidate */ }
+    }
+  }
+  return changed;
+}
+
 // Find best corridor in a city, region, metro area, or state (cached for consistency)
 app.post('/api/find-best-in-city', async (req, res) => {
   const body = req.body || {};
@@ -673,12 +717,15 @@ app.post('/api/find-best-in-city', async (req, res) => {
       const cached = getCachedScore('city', area);
       if (cached) {
         console.log('[find-best] Cache hit:', area);
+        // Older cached results predate map coordinates — backfill and re-save once
+        if (await ensureCorridorCoords(cached.result)) setCachedScore('city', area, cached.result);
         return res.json({ ...cached.result, cached: true, cached_at: cached.ts });
       }
     }
     console.log('[find-best] Searching:', area, force ? '(forced rescore)' : '');
     const result = await findBestInCityWithLLM(area);
     if (!result.clarification_needed) {
+      await ensureCorridorCoords(result);
       setCachedScore('city', area, result);
     }
     res.json(result);

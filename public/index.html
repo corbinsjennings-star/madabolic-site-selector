@@ -277,6 +277,25 @@ button.secondary:hover:not(:disabled) { background: var(--surface-2); border-col
   .pros-cons { grid-template-columns: 1fr; }
 }
 </style>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<style>
+#corridor-map { height: 380px; border-radius: 8px; border: 1px solid var(--line-strong); margin-bottom: 16px; background: #0b0b0b; }
+.mad-pin { width: 32px; height: 32px; border-radius: 50%; background: #0e0e0e; border: 2px solid var(--accent); color: var(--accent); font-weight: 800; font-size: 14px; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 0 4px rgba(94,221,193,0.15), 0 4px 12px rgba(0,0,0,0.6); font-family: inherit; }
+.mad-pin.top { background: var(--accent); color: #000; width: 38px; height: 38px; font-size: 16px; }
+.mad-pin.active { transform: scale(1.18); box-shadow: 0 0 0 6px rgba(94,221,193,0.35), 0 4px 16px rgba(0,0,0,0.7); }
+.leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #111; color: #fff; border: 1px solid var(--line-strong); }
+.leaflet-popup-content { margin: 12px 14px; font-family: inherit; font-size: 13px; line-height: 1.45; min-width: 220px; }
+.map-pop-rank { font-size: 10px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--accent); font-weight: 700; }
+.map-pop-addr { font-weight: 600; margin: 4px 0 6px; }
+.map-pop-score { font-size: 22px; font-weight: 800; color: var(--accent); }
+.map-pop-reason { color: var(--muted); font-size: 12px; margin: 6px 0 10px; }
+.map-pop-btn { width: 100%; padding: 8px 10px; font-size: 11px; }
+.map-pop-approx { font-size: 10px; color: var(--muted); font-style: italic; }
+.tc-row { cursor: pointer; }
+.tc-row.tc-selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-glow); }
+.leaflet-container a { color: var(--accent); }
+</style>
 </head>
 <body>
 <div class="wrap">
@@ -317,6 +336,7 @@ button.secondary:hover:not(:disabled) { background: var(--surface-2); border-col
   <div id="top-corridors-card" style="display:none">
     <div class="card">
       <div class="section-title">Top 5 Corridors in This Area</div>
+      <div id="corridor-map"></div>
       <div class="top-corridors" id="top-corridors-list"></div>
       <p style="font-size:11px;color:var(--muted);margin:12px 0 0;font-style:italic">#1 is fully scored below. Click "Score This" on any other corridor to deep-dive on it.</p>
     </div>
@@ -539,6 +559,99 @@ function renderClarification(result) {
   resultsEl.classList.remove('show');
 }
 
+// ====== CORRIDOR MAP ======
+let corridorMap = null;
+let corridorMarkers = [];
+let corridorData = [];
+
+function scoreCorridor(addr) {
+  addrInput.value = addr;
+  const addressBtn = document.querySelector('.mode-btn[data-mode="address"]');
+  if (!addressBtn.classList.contains('active')) addressBtn.click();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  runEvaluation(false);
+}
+
+function pinIcon(rank, active) {
+  return L.divIcon({
+    className: '',
+    html: `<div class="mad-pin ${rank === 1 ? 'top' : ''} ${active ? 'active' : ''}">${rank}</div>`,
+    iconSize: rank === 1 ? [38, 38] : [32, 32],
+    iconAnchor: rank === 1 ? [19, 19] : [16, 16],
+    popupAnchor: [0, -18]
+  });
+}
+
+function popupHtml(c) {
+  const rank = c.rank || '?';
+  const btn = rank === 1
+    ? `<button class="map-pop-btn" data-act="top">View Full Score Below</button>`
+    : `<button class="map-pop-btn" data-act="score">Run Full Score on This Spot</button>`;
+  return `<div class="map-pop-rank">#${rank} corridor</div>
+    <div class="map-pop-addr">${escapeHtml(c.address || '')}</div>
+    <div class="map-pop-score">${c.estimated_score != null ? c.estimated_score : '—'}<span style="font-size:12px;color:var(--muted);font-weight:600"> / 100 est.</span></div>
+    <div class="map-pop-reason">${escapeHtml(c.reasoning || '')}</div>
+    ${btn}
+    ${c.coords_approx ? '<div class="map-pop-approx" style="margin-top:6px">Pin placement approximate</div>' : ''}`;
+}
+
+function focusCorridor(i, openPopup) {
+  corridorMarkers.forEach((m, j) => { if (m) m.setIcon(pinIcon(corridorData[j].rank, j === i)); });
+  document.querySelectorAll('#top-corridors-list .tc-row').forEach((r, j) => r.classList.toggle('tc-selected', j === i));
+  const m = corridorMarkers[i];
+  if (m && corridorMap) {
+    corridorMap.flyTo(m.getLatLng(), Math.max(corridorMap.getZoom(), 14), { duration: 0.6 });
+    if (openPopup) m.openPopup();
+  }
+}
+
+function renderCorridorMap(list) {
+  const el = document.getElementById('corridor-map');
+  if (typeof L === 'undefined') { el.style.display = 'none'; return; }
+  corridorData = list;
+  const pts = list.map(c => (Number.isFinite(Number(c.lat)) && Number.isFinite(Number(c.lng)) && Number(c.lat) !== 0) ? [Number(c.lat), Number(c.lng)] : null);
+  if (!pts.some(Boolean)) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+
+  if (!corridorMap) {
+    corridorMap = L.map(el, { scrollWheelZoom: false });
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+      subdomains: 'abcd',
+      maxZoom: 19
+    }).addTo(corridorMap);
+  }
+  corridorMarkers.forEach(m => m && m.remove());
+  corridorMarkers = pts.map((p, i) => {
+    if (!p) return null;
+    const c = list[i];
+    const m = L.marker(p, { icon: pinIcon(c.rank, false), zIndexOffset: c.rank === 1 ? 1000 : 0 }).addTo(corridorMap);
+    m.bindPopup(popupHtml(c));
+    m.on('click', () => focusCorridor(i, false));
+    m.on('popupopen', e => {
+      const btn = e.popup.getElement().querySelector('.map-pop-btn');
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        if (btn.dataset.act === 'top') {
+          m.closePopup();
+          document.getElementById('score-circle').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          scoreCorridor(c.address);
+        }
+      });
+    });
+    return m;
+  });
+
+  // Container may have just become visible — let layout settle, then fit all pins
+  setTimeout(() => {
+    corridorMap.invalidateSize();
+    const valid = pts.filter(Boolean);
+    if (valid.length === 1) corridorMap.setView(valid[0], 14);
+    else corridorMap.fitBounds(L.latLngBounds(valid).pad(0.25));
+  }, 80);
+}
+
 let currentMode = 'city'; // 'address' or 'city' — default is city/area search
 
 async function runEvaluation(forceRescore = false) {
@@ -693,13 +806,16 @@ function renderResults(address, result) {
       </div>`;
     }).join('');
     document.querySelectorAll('#top-corridors-list .tc-action').forEach(btn => {
-      btn.addEventListener('click', () => {
-        addrInput.value = btn.dataset.corridor;
-        const addressBtn = document.querySelector('.mode-btn[data-mode="address"]');
-        if (!addressBtn.classList.contains('active')) addressBtn.click();
-        runEvaluation();
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        scoreCorridor(btn.dataset.corridor);
       });
     });
+    // Clicking a row highlights its pin on the map
+    document.querySelectorAll('#top-corridors-list .tc-row').forEach((row, i) => {
+      row.addEventListener('click', () => focusCorridor(i, true));
+    });
+    renderCorridorMap(topList);
   } else {
     topCard.style.display = 'none';
   }
