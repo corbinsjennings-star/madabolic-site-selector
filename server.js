@@ -115,8 +115,45 @@ function benchmarkFingerprint() {
   }
 }
 
+// Bump when scoring logic/prompts change so stale cached results are not served.
+const PROMPT_VERSION = 'v7-territory-calib';
+
 function cacheKey(mode, addr) {
-  return `${mode}::${benchmarkFingerprint()}::${normalizeAddress(addr)}`;
+  return `${mode}::${PROMPT_VERSION}::${benchmarkFingerprint()}::${normalizeAddress(addr)}`;
+}
+
+// ============ TERRITORY (existing studio no-go zones) ============
+// Rule from Corbin: never SUGGEST a new spot inside an existing studio's territory.
+// Walk-everywhere city: 15-minute walk (~0.75 mi). Drive market: 10-minute drive (~3 mi).
+// This is NOT a score penalty — a spot outside the zone scores purely on its own merits.
+const STUDIOS_PATH = path.join(__dirname, 'data', 'studios.json');
+function loadStudios() {
+  try { return JSON.parse(fs.readFileSync(STUDIOS_PATH, 'utf8')); } catch (e) { return { studios: [], walk_radius_miles: 0.75, drive_radius_miles: 3 }; }
+}
+function haversineMiles(lat1, lng1, lat2, lng2) {
+  const R = 3958.8, toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function territoryConflicts(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return [];
+  const cfg = loadStudios();
+  return (cfg.studios || []).map(s => {
+    const miles = haversineMiles(lat, lng, s.lat, s.lng);
+    const radius = s.mode === 'walk' ? cfg.walk_radius_miles : cfg.drive_radius_miles;
+    return { name: s.name, address: s.address, miles: Math.round(miles * 100) / 100, radius, zone: s.mode === 'walk' ? '15-min walk' : '10-min drive' };
+  }).filter(c => c.miles <= c.radius).sort((a, b) => a.miles - b.miles);
+}
+function territoryPromptBlock() {
+  const cfg = loadStudios();
+  const lines = (cfg.studios || []).map(s =>
+    `- ${s.name}: ${s.address} (${s.lat}, ${s.lng}) — no-go zone ${s.mode === 'walk' ? `15-min walk ≈ ${cfg.walk_radius_miles} mi` : `10-min drive ≈ ${cfg.drive_radius_miles} mi`}`
+  ).join('\n');
+  return `EXISTING MADabolic STUDIOS — TERRITORY NO-GO ZONES (HARD RULE):
+Never recommend or list a corridor inside an existing studio's territory. In walk-everywhere cities the territory is a 15-minute walk around the studio; in drive markets it is a 10-minute drive. Those neighborhoods are already served — suggesting them is useless to the operator.
+This is ONLY an exclusion rule, NOT a scoring penalty: a corridor just outside a zone (e.g. Falls Church or Vienna relative to Arlington/Alexandria) is scored purely on its own merits with zero deduction for nearby studios, because morning consumption anchors at home.
+${lines}`;
 }
 
 function loadCache() {
@@ -209,6 +246,19 @@ const VARIABLES = [
 
 function totalScore(scores) {
   return VARIABLES.reduce((sum, v) => sum + (scores[v.key] || 0), 0);
+}
+
+// SCORE CALIBRATION (fit 2026-12-07 on Opus 5.5).
+// Blind test: 10 real studios re-scored without seeing their own known result. Opus ranked them in
+// the right order but compressed the scale — top performers came out 3-7 pts low (South End 79 vs
+// 86, Cincinnati 78 vs 83, Alexandria 85 vs 88) and the failed Johns Creek 5 pts high (45 vs 40).
+// A linear stretch fit to those 10 anchors cuts average error from 3.9 to 2.5 pts.
+// Re-fit whenever the model changes: run blind calibration again (exclude_benchmark_id).
+const CALIB_A = 1.127, CALIB_B = -6.22;
+function calibrateScore(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  return Math.max(0, Math.min(100, Math.round(CALIB_A * n + CALIB_B)));
 }
 function tierFromScore(score) {
   if (score >= 85) return 'Strong Fit';
@@ -467,12 +517,13 @@ async function runModelForJson(client, prompt, { maxSearches = 6, maxTokens = 16
   return safeParseModelJson(objMatch[0]);
 }
 
-async function scoreAddressWithLLM(address) {
+async function scoreAddressWithLLM(address, { excludeId } = {}) {
   if (!ANTHROPIC_API_KEY) {
     throw new Error('ANTHROPIC_API_KEY not configured. Set it in environment variables.');
   }
   const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
-  const benchmarks = (loadStore().locations || []).filter(l => l.demographic_scores);
+  // excludeId: blind calibration — hide that studio's own known result from the model
+  const benchmarks = (loadStore().locations || []).filter(l => l.demographic_scores && l.id !== excludeId);
   const prompt = buildScoringPrompt(address, benchmarks);
 
   const parsed = await runModelForJson(client, prompt, { maxSearches: 6 });
@@ -482,10 +533,15 @@ async function scoreAddressWithLLM(address) {
     return parsed;
   }
 
-  // Compute total + tier
-  const total = totalScore(parsed.scores);
+  // Compute total + tier (calibrated; raw_total kept for re-fitting)
+  const raw_total = totalScore(parsed.scores);
+  const total = calibrateScore(raw_total);
+  if (parsed.nearby_alternative && parsed.nearby_alternative.estimated_score != null) {
+    parsed.nearby_alternative.estimated_score = calibrateScore(parsed.nearby_alternative.estimated_score);
+  }
   return {
     ...parsed,
+    raw_total,
     total,
     tier: tierFromScore(total)
   };
@@ -524,7 +580,7 @@ The input "${area}" may be ANY of the following, and you must adapt:
 - A neighborhood-scale input (e.g. "South End Charlotte") — score that area directly
 
 For broader areas, your job is to NARROW IT DOWN. Examples:
-- "Northern Virginia" → consider Arlington, Alexandria, Falls Church, Vienna, McLean, Reston, Tysons, Old Town Manassas, Fairfax. Pick the best sub-city, then the best corridor in that sub-city. (Note: Arlington and Alexandria already have MAD locations — flag cannibalization, recommend a different sub-area like Falls Church or Vienna.)
+- "Northern Virginia" → consider Arlington, Alexandria, Falls Church, Vienna, McLean, Reston, Tysons, Old Town Manassas, Fairfax. Pick the best sub-city, then the best corridor in that sub-city. Clarendon and Old Town Alexandria are already MAD territory, so look outside those zones (Falls Church, Vienna, Del Ray, Shirlington, Reston, etc.).
 - "Bay Area" → consider Berkeley, Oakland, Walnut Creek, San Mateo, Palo Alto, Mill Valley, etc. Pick best sub-area, then corridor.
 - "Triangle NC" → consider Raleigh, Durham, Chapel Hill, Cary. Pick best sub-area, then corridor.
 - "Florida" → narrow to a metro (Tampa, Orlando, Jacksonville, etc.) then to a corridor. Avoid Jupiter (already exists).
@@ -547,19 +603,7 @@ MADabolic FAILURE PATTERNS (kill criteria to AVOID):
 - Entertainment district trap (RiNo Denver, Tampa Ybor, H Street DC: high Walk Score and density but nightlife/brewery-dominant cultural use → trial without retention)
 - Below-sweet-spot income + stroad combo (St Pete failure: $57-70k median + industrial corridor = closure)
 
-EXISTING MADabolic LOCATIONS (FYI for context — do NOT use these as a cannibalization penalty. MAD corporate enforces territorial protection, and morning consumption anchors at home not at work, so existing nearby studios are not a meaningful negative. Score locations on their own merits.):
-- Washington DC metro (Alexandria, Arlington, Dupont, H Street, 14th Street)
-- Atlanta (Old Fourth Ward / Sweet Auburn)
-- Austin TX (St Elmo)
-- Asheville NC (South Slope)
-- Bend OR (Old Bend Downtown)
-- Cincinnati OH (Woodburn / East Walnut Hills)
-- Charlottesville VA (Preston Ave)
-- Denver CO (RiNo, Westminster)
-- Jupiter FL (Indiantown Rd)
-- Scotts Valley CA (Mt Hermon Rd)
-- Stamford CT (Harbor Point)
-- Tampa FL (Ybor City)
+${territoryPromptBlock()}
 
 REFERENCE BENCHMARKS:
 ${benchSummary}
@@ -567,7 +611,7 @@ ${benchSummary}
 YOUR JOB:
 1. Web-search ${area} for: best sub-areas/cities (if broad), best neighborhoods for affluent young/mid-career professionals 25-45, walkable urban villages, mixed-use corridors, recent boutique fitness openings, recent mixed-use developments, neighborhoods with $100-150k median household income.
 2. If the input is a broad region/state, narrow to the best metros/sub-areas first, then identify the best corridors across those sub-areas. If the input is already a specific city, identify candidate corridors within it.
-3. Identify the TOP 5 candidate corridors total, ranked from best (#1) to fifth-best (#5). Cast a wide net — across sub-cities or across neighborhoods within one city. Each corridor must be specific (city + neighborhood + street + cross-streets).
+3. Identify the TOP 5 candidate corridors total (all outside existing-studio territories), ranked from best (#1) to fifth-best (#5). Also list 2 backup corridors as ranks 6 and 7 in top_corridors (same fields) in case one is later found to sit inside a territory. Cast a wide net — across sub-cities or across neighborhoods within one city. Each corridor must be specific (city + neighborhood + street + cross-streets).
 4. The #1 ranked corridor gets the full 11-variable scoring with detailed pros/cons.
 5. Each of the 5 corridors (including #1) gets an estimated score (0-100) and 1-2 sentence reasoning explaining why it ranks where it does.
 6. Score the #1 corridor using the full 11-variable framework.
@@ -575,7 +619,7 @@ YOUR JOB:
 
 If the area has no good fit (too small, too saturated, all candidates fit failure patterns), say so honestly in the verdict and give the best of bad options with low scores and warnings.
 
-DO NOT use existing nearby MAD locations as a penalty or kill criterion. MAD corporate enforces territorial protection between franchisees. Morning consumption (the high-volume slot) anchors at home before commute, not at work. So if Falls Church scores well on its own fundamentals, recommend Falls Church even though Arlington and Alexandria exist nearby. Optional brief mention is fine but it should NOT swing the score or verdict. Recommend the corridor that best fits MAD success patterns regardless of nearby existing studios.
+TERRITORY RULE RECAP: every corridor you list (all ranks) must be OUTSIDE every no-go zone above — check distance against the studio coordinates before listing it. Outside the zones, nearby studios carry NO penalty: if Falls Church scores well on its own fundamentals, recommend it and score it fully.
 
 Return ONLY valid JSON, no markdown:
 {
@@ -586,7 +630,9 @@ Return ONLY valid JSON, no markdown:
     {"rank": 2, "address": "<corridor 2 city + neighborhood + street>", "estimated_score": <number 0-100>, "reasoning": "1-2 sentence why this is #2", "lat": <number>, "lng": <number>},
     {"rank": 3, "address": "<corridor 3 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
     {"rank": 4, "address": "<corridor 4 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
-    {"rank": 5, "address": "<corridor 5 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>}
+    {"rank": 5, "address": "<corridor 5 ...>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
+    {"rank": 6, "address": "<backup corridor>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>},
+    {"rank": 7, "address": "<backup corridor>", "estimated_score": <number 0-100>, "reasoning": "...", "lat": <number>, "lng": <number>}
   ],
   (lat/lng: give your best precise coordinates for the center of each recommended corridor so it can be pinned on a map.)
   "alternative_corridors_considered": ["<short list of any other corridors briefly considered but didn't make top 5>"],
@@ -609,11 +655,11 @@ Return ONLY valid JSON, no markdown:
 }`;
 }
 
-async function findBestInCityWithLLM(area) {
+async function findBestInCityWithLLM(area, extraNote = '') {
   if (!ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY not configured.');
   const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
   const benchmarks = (loadStore().locations || []).filter(l => l.demographic_scores);
-  const prompt = buildCitySearchPrompt(area, benchmarks);
+  const prompt = buildCitySearchPrompt(area, benchmarks) + (extraNote ? `\n\n${extraNote}` : '');
 
   const parsed = await runModelForJson(client, prompt, { maxSearches: 8 });
 
@@ -622,8 +668,12 @@ async function findBestInCityWithLLM(area) {
     return parsed;
   }
 
-  const total = totalScore(parsed.scores);
-  return { ...parsed, total, tier: tierFromScore(total) };
+  const raw_total = totalScore(parsed.scores);
+  const total = calibrateScore(raw_total);
+  if (Array.isArray(parsed.top_corridors)) {
+    parsed.top_corridors = parsed.top_corridors.map(c => ({ ...c, raw_estimated_score: c.estimated_score, estimated_score: calibrateScore(c.estimated_score) }));
+  }
+  return { ...parsed, raw_total, total, tier: tierFromScore(total) };
 }
 
 // ============ ROUTES ============
@@ -666,7 +716,7 @@ app.get('/api/locations', (req, res) => {
 
 // Score a prospective address (cached for consistency across users)
 app.post('/api/score', async (req, res) => {
-  const { address, force } = req.body || {};
+  const { address, force, exclude_benchmark_id } = req.body || {};
   if (!address || typeof address !== 'string' || address.trim().length < 3) {
     return res.status(400).json({ error: 'address required (string, min 3 chars)' });
   }
@@ -674,6 +724,12 @@ app.post('/api/score', async (req, res) => {
     return res.status(503).json({ error: 'Scoring is not configured. Set ANTHROPIC_API_KEY in environment variables.' });
   }
   try {
+    // Blind calibration run: never cached, benchmark hidden from the model
+    if (exclude_benchmark_id) {
+      console.log('[calibrate] Blind scoring', address, 'without', exclude_benchmark_id);
+      const r = await scoreAddressWithLLM(address.trim(), { excludeId: String(exclude_benchmark_id) });
+      return res.json({ ...r, calibration_run: true });
+    }
     const cleanAddr = await canonicalizeInput('score', address.trim());
     if (!force) {
       const cached = getCachedScore('score', cleanAddr);
@@ -686,6 +742,11 @@ app.post('/api/score', async (req, res) => {
     const result = await scoreAddressWithLLM(cleanAddr);
     // Only cache full scoring results, not clarification requests
     if (!result.clarification_needed) {
+      // Territory check (informational only — never changes the score)
+      try {
+        const hit = await nominatim(cleanAddr);
+        if (hit) result.territory_conflict = territoryConflicts(hit.lat, hit.lng);
+      } catch (e) { /* geocode failure is non-fatal */ }
       setCachedScore('score', cleanAddr, result);
     }
     res.json(result);
@@ -738,6 +799,23 @@ async function ensureCorridorCoords(result) {
   return changed;
 }
 
+// Drops corridors inside existing-studio territories, keeps the best 5, re-ranks.
+// Returns the address of the original #1 if it had to be removed (caller retries), else null.
+function applyTerritoryFilter(result) {
+  const list = Array.isArray(result.top_corridors) ? [...result.top_corridors].sort((a, b) => (a.rank || 99) - (b.rank || 99)) : [];
+  const kept = [], removed = [];
+  for (const c of list) {
+    const conf = territoryConflicts(Number(c.lat), Number(c.lng));
+    if (conf.length) removed.push({ address: c.address, inside: conf[0].name, miles: conf[0].miles });
+    else kept.push(c);
+  }
+  result.top_corridors = kept.slice(0, 5).map((c, i) => ({ ...c, rank: i + 1 }));
+  result.territory_excluded = removed;
+  if (removed.length) console.log('[territory] excluded:', removed.map(r => `${r.address} (${r.miles}mi from ${r.inside})`).join('; '));
+  const top = list[0];
+  return top && removed.some(r => r.address === top.address) ? top.address : null;
+}
+
 // Find best corridor in a city, region, metro area, or state (cached for consistency)
 app.post('/api/find-best-in-city', async (req, res) => {
   const body = req.body || {};
@@ -762,9 +840,20 @@ app.post('/api/find-best-in-city', async (req, res) => {
       }
     }
     console.log('[find-best] Searching:', area, force ? '(forced rescore)' : '');
-    const result = await findBestInCityWithLLM(area);
+    let result = await findBestInCityWithLLM(area);
     if (!result.clarification_needed) {
       await ensureCorridorCoords(result);
+      let removedTop = applyTerritoryFilter(result);
+      if (removedTop) {
+        // The fully-scored #1 sat inside an existing territory — redo once with it excluded
+        console.log('[find-best] #1 was inside territory, retrying:', removedTop);
+        const retry = await findBestInCityWithLLM(area, `IMPORTANT: "${removedTop}" is inside an existing MADabolic territory and must NOT be listed. Choose different corridors.`);
+        if (!retry.clarification_needed) {
+          await ensureCorridorCoords(retry);
+          applyTerritoryFilter(retry);
+          result = retry;
+        }
+      }
       setCachedScore('city', area, result);
     }
     res.json(result);

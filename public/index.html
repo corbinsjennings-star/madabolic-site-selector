@@ -845,7 +845,9 @@ function renderResults(address, result) {
   }
 
   // Verdict
-  document.getElementById('verdict').textContent = result.verdict + (result.confidence ? `\n\nConfidence: ${result.confidence}` : '');
+  const tc = Array.isArray(result.territory_conflict) && result.territory_conflict[0];
+  const tcNote = tc ? `\n\n⚠ Territory: this spot is ${tc.miles} mi from MADabolic ${tc.name} (${tc.address}), inside its ${tc.zone} territory. Score is unaffected, but this area is already served.` : '';
+  document.getElementById('verdict').textContent = result.verdict + (result.confidence ? `\n\nConfidence: ${result.confidence}` : '') + tcNote;
 
   // Pros/cons
   document.getElementById('pros-list').innerHTML = (result.pros || []).map(p => `<li>${escapeHtml(p)}</li>`).join('') || '<li style="color:var(--muted)">No pros listed.</li>';
@@ -923,8 +925,10 @@ function buildManualPanel(scores) {
   });
 }
 
+// Same calibration stretch the server applies (see CALIB_A/CALIB_B in server.js)
+function calibrateScore(raw) { return Math.max(0, Math.min(100, Math.round(1.127 * raw - 6.22))); }
 function updateDisplay() {
-  const total = totalScore(currentScores);
+  const total = calibrateScore(totalScore(currentScores));
   const tier = tierFromScore(total);
   const memberRange = memberRangeFromScore(total);
   document.getElementById('score-num').textContent = total;
